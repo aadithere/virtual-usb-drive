@@ -75,6 +75,10 @@ services and does not use their APIs.
 
 Eject the drive before you close the app. Use **Eject** on the Drive tab.
 
+Start the app normally, from the Start menu. Do not use **Run as administrator**:
+a drive that an elevated app mounts does not appear for normal programs, even
+though the app says it is mounted.
+
 ### If it does not install or does not start
 
 Older builds loaded `VCRUNTIME140.dll` from the Visual C++ runtime, and a PC
@@ -82,8 +86,13 @@ without that runtime shows **VCRUNTIME140.dll was not found**. Version 0.1.1
 and later link the runtime into the engine, so this error is gone. If you have
 this error, remove the old copy and install the new one.
 
-To remove the app, including a half-finished install, run this in PowerShell as
-administrator:
+To do everything in one step, double-click **`repair.bat`** (it is in the repo
+root and attached to the release). It removes the app and WinFsp, installs both
+again from the internet, and starts the app. It needs internet access, or these
+two files next to it: `winfsp-*.msi` and `Virtual-USB-Drive_*-x64-setup.exe`.
+
+To remove the app only, including a half-finished install, run this in PowerShell
+as administrator:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\uninstall.ps1
