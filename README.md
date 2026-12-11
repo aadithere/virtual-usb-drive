@@ -159,10 +159,13 @@ stores it in `remote_version` and refuses to overwrite a different value.
 
 These parts are honestly incomplete:
 
-1. **WinFsp is not installed on this machine**, so a real mount was not run
-   here. The share link is checked with two real engine processes
-   (`scripts/share-test.sh`: write, list, read, mkdir, move, delete, client
-   mirror). Mounting itself is untested on this PC.
+1. **Not tested on two separate PCs yet.** The whole path was run on one PC
+   with two engine processes: a real WinFsp drive letter mounted, a file was
+   read from the share, a text file and a 3 MB file were written through the
+   drive and arrived on the storage side with the same checksum, a folder was
+   created, a file was deleted on both sides, and the drive ejected cleanly.
+   A LAN run between two real machines and Windows Explorer copy of very large
+   folders are still untested.
 2. **No encryption.** The share uses plain HTTP with a pairing code, on a LAN.
    Do not expose port 4747 to the internet.
 3. **No TLS and no NAT traversal.** Both PCs must be on the same network.

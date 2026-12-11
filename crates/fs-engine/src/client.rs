@@ -79,6 +79,12 @@ impl HostClient {
             .header("X-Share-Token", &self.code)
     }
 
+    fn put(&self, path: &str) -> reqwest::blocking::RequestBuilder {
+        self.http
+            .put(self.url(path))
+            .header("X-Share-Token", &self.code)
+    }
+
     fn get(&self, path: &str, query: &[(&str, String)]) -> reqwest::blocking::RequestBuilder {
         self.http
             .get(self.url(path))
@@ -191,7 +197,7 @@ impl HostClient {
             .with_context(|| format!("cannot read {}", local.display()))?;
         let body = reqwest::blocking::Body::new(file);
         let response = self
-            .post("/v1/write")
+            .put("/v1/write")
             .query(&[
                 ("path", rel.to_string()),
                 ("mtime", mtime_ms.to_string()),
