@@ -1,0 +1,35 @@
+[package]
+name = "fs-engine"
+version = "0.1.0"
+edition = "2021"
+description = "Virtual USB Drive filesystem engine (WinFsp user-mode filesystem)"
+# The `winfsp` crate is GPL-3.0, so this binary is GPL-3.0 as well.
+license = "GPL-3.0-only"
+
+[[bin]]
+name = "fs-engine"
+path = "src/main.rs"
+
+[build-dependencies]
+# The build script needs the crate's `build` module (feature `delayload`).
+winfsp = { version = "0.13", default-features = false, features = ["delayload"] }
+
+[dependencies]
+winfsp = "0.13"
+winfsp-sys = "0.12"
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+uuid = { version = "1", features = ["v4"] }
+sha2 = "0.10"
+hex = "0.4"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-appender = "0.2"
+parking_lot = "0.12"
+mime_guess = "2"
+directories = "5"
+tiny_http = "0.12"

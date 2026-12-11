@@ -1,0 +1,16 @@
+target/
+node_modules/
+dist/
+.refs/
+gen/
+*.log
+
+# Copied engine binary for the installer
+apps/desktop/src-tauri/fs-engine.exe
+apps/desktop/src-tauri/target/
+
+# Local run data
+data/
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
