@@ -75,6 +75,29 @@ services and does not use their APIs.
 
 Eject the drive before you close the app. Use **Eject** on the Drive tab.
 
+### If it does not install or does not start
+
+Older builds loaded `VCRUNTIME140.dll` from the Visual C++ runtime, and a PC
+without that runtime shows **VCRUNTIME140.dll was not found**. Version 0.1.1
+and later link the runtime into the engine, so this error is gone. If you have
+this error, remove the old copy and install the new one.
+
+To remove the app, including a half-finished install, run this in PowerShell as
+administrator:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\uninstall.ps1
+```
+
+The script stops the app, runs the vendor uninstaller, and removes left-over
+files, shortcuts, registry entries, firewall rules and user data. Add
+`-KeepUserData` to keep the cache and the pairing settings. WinFsp is not
+removed.
+
+On a PC where WinFsp is missing, the app shows **WinFsp is installed** in red on
+the first screen. Install WinFsp from https://winfsp.dev/rel and start the app
+again.
+
 ## Development
 
 Prerequisites: Rust (MSVC toolchain), Node.js 20+, WinFsp (for mounts).
@@ -109,6 +132,11 @@ the test uses.
 The installer output is in `apps\desktop\src-tauri\target\release\bundle`.
 
 Rust builds need `LIBCLANG_PATH` when `bindgen` cannot find libclang.
+
+`scripts/build.ps1` builds the engine with `-C target-feature=+crt-static` so the
+shipped `fs-engine.exe` does not import `VCRUNTIME140.dll`. Keep that flag if you
+build by hand; otherwise installer users without the Visual C++ redistributable
+cannot start the app.
 
 ### Layout
 

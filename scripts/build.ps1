@@ -4,8 +4,17 @@ $root = Split-Path -Parent $PSScriptRoot
 Push-Location $root
 try {
     Write-Host "Building fs-engine (release)..." -ForegroundColor Cyan
-    cargo build --release -p fs-engine
-    if ($LASTEXITCODE -ne 0) { throw "engine build failed" }
+    # Link the C runtime into the engine. Without this the engine imports
+    # VCRUNTIME140.dll, and Windows PCs without the Visual C++ redistributable
+    # fail to start it ("VCRUNTIME140.dll was not found").
+    $env:RUSTFLAGS = "-C target-feature=+crt-static"
+    try {
+        cargo build --release -p fs-engine
+        if ($LASTEXITCODE -ne 0) { throw "engine build failed" }
+    }
+    finally {
+        Remove-Item Env:\RUSTFLAGS -ErrorAction SilentlyContinue
+    }
 
     Copy-Item "target\release\fs-engine.exe" "apps\desktop\src-tauri\fs-engine.exe" -Force
 

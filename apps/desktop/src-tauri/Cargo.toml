@@ -1,6 +1,6 @@
 [package]
 name = "virtual-usb-drive"
-version = "0.1.0"
+version = "0.1.1"
 description = "Virtual USB Drive desktop app"
 edition = "2021"
 
