@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { open } from "@tauri-apps/plugin-dialog";
+import { open, save } from "@tauri-apps/plugin-dialog";
 import { invoke } from "@tauri-apps/api/core";
 import {
   api,
@@ -101,7 +101,10 @@ export default function App() {
     );
   }
 
-  const needsSetup = !config.share_root.trim() && !config.host_url.trim();
+  const needsSetup =
+    !config.host_url.trim() &&
+    config.share_paths.length === 0 &&
+    !config.share_root.trim();
   if (needsSetup) {
     return (
       <SetupWizard config={config} onDone={refresh} status={status} />
@@ -169,6 +172,18 @@ export default function App() {
             onRefresh={refresh}
             onMount={(letter) => act("mount", () => api.mount(letter), "Drive mounted")}
             onUnmount={() => act("unmount", () => api.unmount(), "Drive ejected")}
+            onDownload={async (entry) => {
+              const dest = await save({
+                title: "Save this file to this PC",
+                defaultPath: entry.name,
+              });
+              if (typeof dest !== "string" || !dest) return;
+              await act(
+                "download",
+                () => api.download(entry.path, dest),
+                `Saved ${entry.name}`,
+              );
+            }}
           />
         )}
         {view === "storage" && (
@@ -213,7 +228,7 @@ function SetupWizard({
   onDone: () => Promise<void>;
 }) {
   const [role, setRole] = useState<"host" | "client" | null>(null);
-  const [folder, setFolder] = useState("");
+  const [items, setItems] = useState<string[]>([]);
   const [provider, setProvider] = useState("folder");
   const [clouds, setClouds] = useState<{ kind: string; label: string; path: string }[]>([]);
   const [url, setUrl] = useState("");
@@ -228,20 +243,49 @@ function SetupWizard({
       .catch(() => setClouds([]));
   }, []);
 
-  async function pickFolder() {
-    const picked = await open({ directory: true, multiple: false, title: "Choose the folder to share" });
-    if (typeof picked === "string") setFolder(picked);
+  async function addFolders() {
+    const picked = await open({
+      directory: true,
+      multiple: true,
+      title: "Choose the folders to share",
+    });
+    if (Array.isArray(picked)) addItems(picked);
+    else if (typeof picked === "string") addItems([picked]);
+  }
+
+  async function addFiles() {
+    const picked = await open({
+      directory: false,
+      multiple: true,
+      title: "Choose the files to share",
+    });
+    if (Array.isArray(picked)) addItems(picked);
+    else if (typeof picked === "string") addItems([picked]);
+  }
+
+  function addItems(paths: string[]) {
+    setItems((prev) => [...prev, ...paths.filter((p) => p.trim() && !prev.includes(p))]);
+  }
+
+  function removeItem(path: string) {
+    setItems((prev) => prev.filter((p) => p !== path));
   }
 
   async function startHost() {
-    if (!folder.trim()) {
-      setError("Choose the folder that this PC shares.");
+    if (items.length === 0) {
+      setError("Choose at least one folder or file to share.");
       return;
     }
     setBusy(true);
     setError(null);
     try {
-      await api.saveConfig({ ...config, role: "host", share_root: folder.trim(), provider });
+      await api.saveConfig({
+        ...config,
+        role: "host",
+        share_root: items[0] ?? "",
+        share_paths: items,
+        provider,
+      });
       await onDone();
     } catch (err) {
       setError(String(err));
@@ -337,13 +381,20 @@ function SetupWizard({
             </p>
 
             <div className="field">
-              <label>Folder</label>
+              <label>Folders and files to share</label>
+              <SharedItemList items={items} onRemove={removeItem} />
               <div className="row">
-                <input value={folder} placeholder="C:\\Users\\you\\Virtual USB" onChange={(e) => setFolder(e.target.value)} />
-                <button className="ghost" onClick={pickFolder}>
-                  Choose…
+                <button className="ghost" onClick={addFolders}>
+                  <Icon name="folder" /> Add folders
+                </button>
+                <button className="ghost" onClick={addFiles}>
+                  <Icon name="file" /> Add files
                 </button>
               </div>
+              <p className="hint">
+                Each one shows as an item at the top of the drive on the pen drive PC. Choose only
+                what the other PC should see.
+              </p>
             </div>
 
             <div className="field">
@@ -361,7 +412,7 @@ function SetupWizard({
                     onClick={() => {
                       setProvider(id);
                       const cloud = clouds.find((c) => c.kind === id);
-                      if (cloud) setFolder(cloud.path);
+                      if (cloud) setItems([cloud.path]);
                     }}
                   >
                     {label}
@@ -438,6 +489,7 @@ function DriveView({
   onRefresh,
   onMount,
   onUnmount,
+  onDownload,
 }: {
   status: Status;
   mounted: boolean;
@@ -449,12 +501,15 @@ function DriveView({
   onRefresh: () => Promise<void>;
   onMount: (letter: string) => void;
   onUnmount: () => void;
+  onDownload: (entry: Entry) => void;
 }) {
   const [letter, setLetter] = useState(status.drive_letter);
   const usedPct = status.total_bytes
     ? Math.min(100, (status.used_bytes / status.total_bytes) * 100)
     : 0;
   const ready = status.winfsp_installed && status.host.connected;
+  // The pen drive PC decides whether to mount the drive, and which letter.
+  const canMount = status.role !== "host";
   const segments = browserPath.split("\\").filter(Boolean);
   const [search, setSearch] = useState("");
 
@@ -469,7 +524,11 @@ function DriveView({
           <h1>{status.drive_name}</h1>
           <p>
             {status.role === "host"
-              ? `Shared from this PC: ${status.share.root || "no folder yet"}`
+              ? `Shared from this PC: ${
+                  status.share.items.length > 0
+                    ? status.share.items.join(", ")
+                    : "no folder yet"
+                }`
               : `From the storage PC (${status.host.name || "shared folder"})`}
           </p>
         </div>
@@ -513,30 +572,39 @@ function DriveView({
         </div>
 
         <div className="drive-actions">
-          {!mounted && (
-            <select
-              className="letter-select"
-              value={letter}
-              onChange={(e) => setLetter(e.target.value)}
-            >
-              {LETTERS.map((l) => (
-                <option key={l} value={l}>
-                  {l}:
-                </option>
-              ))}
-            </select>
+          {!canMount ? (
+            <span className="pill idle">
+              <span className="dot" />
+              Mounting is done on the pen drive PC
+            </span>
+          ) : (
+            <>
+              {!mounted && (
+                <select
+                  className="letter-select"
+                  value={letter}
+                  onChange={(e) => setLetter(e.target.value)}
+                >
+                  {LETTERS.map((l) => (
+                    <option key={l} value={l}>
+                      {l}:
+                    </option>
+                  ))}
+                </select>
+              )}
+              <button
+                className={mounted ? "ghost" : "primary"}
+                disabled={busy !== null || (!mounted && !ready)}
+                onClick={() => (mounted ? onUnmount() : onMount(letter))}
+              >
+                {busy === "mount" || busy === "unmount"
+                  ? "Working…"
+                  : mounted
+                    ? "Eject"
+                    : "Mount drive"}
+              </button>
+            </>
           )}
-          <button
-            className={mounted ? "ghost" : "primary"}
-            disabled={busy !== null || (!mounted && !ready)}
-            onClick={() => (mounted ? onUnmount() : onMount(letter))}
-          >
-            {busy === "mount" || busy === "unmount"
-              ? "Working…"
-              : mounted
-                ? "Eject"
-                : "Mount drive"}
-          </button>
         </div>
 
         <div className="capacity">
@@ -549,7 +617,7 @@ function DriveView({
           </span>
         </div>
 
-        {!mounted && !ready && (
+        {canMount && !mounted && !ready && (
           <div className="readiness">
             <Check ok={status.winfsp_installed} label="WinFsp driver" />
             <Check ok={status.host.connected} label="Storage PC reachable" />
@@ -598,6 +666,10 @@ function DriveView({
               );
             })}
           </div>
+          <p className="hint list-hint">
+            Open a folder to see what is inside. Use the download button to save a file to this
+            PC.
+          </p>
           <div className="list">
             {browserPath !== "\\" && (
               <button
@@ -618,19 +690,31 @@ function DriveView({
               </div>
             )}
             {shown.map((entry) => (
-              <button
-                key={entry.id}
-                className="row-item"
-                onClick={() => entry.is_dir && setBrowserPath(entry.path)}
-              >
-                <Icon name={entry.is_dir ? "folder" : "file"} />
-                <span className="row-name">{entry.name}</span>
+              <div key={entry.id} className="row-item">
+                <button
+                  className="row-main"
+                  title={entry.is_dir ? "Open folder" : entry.path}
+                  onClick={() => entry.is_dir && setBrowserPath(entry.path)}
+                >
+                  <Icon name={entry.is_dir ? "folder" : "file"} />
+                  <span className="row-name">{entry.name}</span>
+                </button>
                 <span className="row-meta">
                   {entry.is_dir ? "Folder" : formatBytes(entry.size)}
                 </span>
                 <span className="row-meta dim">{formatTime(entry.modified_ms)}</span>
                 <StateDot state={entry.sync_state} />
-              </button>
+                {!entry.is_dir && (
+                  <button
+                    className="icon-btn"
+                    title="Download this file to this PC"
+                    disabled={busy === "download"}
+                    onClick={() => onDownload(entry)}
+                  >
+                    <Icon name="download" />
+                  </button>
+                )}
+              </div>
             ))}
           </div>
         </section>
@@ -648,6 +732,14 @@ function DriveView({
                   <span className="row-name">{entry.name}</span>
                   <span className="row-meta">{formatBytes(entry.size)}</span>
                   <span className="row-meta dim">{formatTime(entry.modified_ms)}</span>
+                  <button
+                    className="icon-btn"
+                    title="Download this file to this PC"
+                    disabled={busy === "download"}
+                    onClick={() => onDownload(entry)}
+                  >
+                    <Icon name="download" />
+                  </button>
                 </div>
               ))}
             </div>
@@ -676,6 +768,46 @@ function DriveView({
         </div>
       </div>
     </>
+  );
+}
+
+function SharedItemList({
+  items,
+  onRemove,
+}: {
+  items: string[];
+  onRemove: (path: string) => void;
+}) {
+  if (items.length === 0) {
+    return (
+      <div className="list shared">
+        <div className="empty">Nothing chosen yet. Add folders or single files.</div>
+      </div>
+    );
+  }
+  return (
+    <div className="list shared">
+      {items.map((item) => {
+        const name = item.split(/[\\/]/).filter(Boolean).pop() ?? item;
+        const looksLikeFile = name.includes(".");
+        return (
+          <div key={item} className="row-item static">
+            <Icon name={looksLikeFile ? "file" : "folder"} />
+            <span className="row-name" title={item}>
+              {name}
+            </span>
+            <span className="row-meta dim">{item}</span>
+            <button
+              className="icon-btn"
+              title="Remove from the shared items"
+              onClick={() => onRemove(item)}
+            >
+              <Icon name="x" />
+            </button>
+          </div>
+        );
+      })}
+    </div>
   );
 }
 
@@ -708,15 +840,44 @@ function StorageView({
   act: (name: string, fn: () => Promise<unknown>, ok?: string) => Promise<void>;
 }) {
   const isHost = config.role === "host";
-  const [folder, setFolder] = useState(config.share_root);
+  const [items, setItems] = useState<string[]>(
+    config.share_paths.length > 0
+      ? config.share_paths
+      : config.share_root.trim()
+        ? [config.share_root]
+        : [],
+  );
   const [provider, setProvider] = useState(config.provider);
   const [port, setPort] = useState(String(config.share_port));
   const [url, setUrl] = useState(config.host_url);
   const [code, setCode] = useState(config.host_code);
 
-  async function chooseFolder() {
-    const picked = await open({ directory: true, multiple: false, title: "Choose the folder to share" });
-    if (typeof picked === "string") setFolder(picked);
+  function addItems(paths: string[]) {
+    setItems((prev) => [...prev, ...paths.filter((p) => p.trim() && !prev.includes(p))]);
+  }
+
+  function removeItem(path: string) {
+    setItems((prev) => prev.filter((p) => p !== path));
+  }
+
+  async function addFolders() {
+    const picked = await open({
+      directory: true,
+      multiple: true,
+      title: "Choose the folders to share",
+    });
+    if (Array.isArray(picked)) addItems(picked);
+    else if (typeof picked === "string") addItems([picked]);
+  }
+
+  async function addFiles() {
+    const picked = await open({
+      directory: false,
+      multiple: true,
+      title: "Choose the files to share",
+    });
+    if (Array.isArray(picked)) addItems(picked);
+    else if (typeof picked === "string") addItems([picked]);
   }
 
   async function saveShare() {
@@ -726,7 +887,8 @@ function StorageView({
         api.saveConfig({
           ...config,
           role: "host",
-          share_root: folder.trim(),
+          share_root: items[0] ?? "",
+          share_paths: items,
           provider,
           share_port: Number(port) || 4747,
         }),
@@ -777,13 +939,20 @@ function StorageView({
         </section>
 
         <section className="panel">
-          <h2>Shared folder</h2>
+          <h2>Folders and files this PC shares</h2>
+          <SharedItemList items={items} onRemove={removeItem} />
           <div className="row">
-            <input value={folder} onChange={(e) => setFolder(e.target.value)} />
-            <button className="ghost" onClick={chooseFolder}>
-              Choose…
+            <button className="ghost" onClick={addFolders}>
+              <Icon name="folder" /> Add folders
+            </button>
+            <button className="ghost" onClick={addFiles}>
+              <Icon name="file" /> Add files
             </button>
           </div>
+          <p className="hint">
+            The pen drive PC sees only these items, at the top of the drive. Choose and change them
+            here; nothing else on this PC is shared.
+          </p>
           <div className="chips">
             {[
               ["folder", "Folder"],
@@ -813,9 +982,9 @@ function StorageView({
             </button>
           </div>
           <p className="hint">
-            {status.share.root
-              ? `Sharing ${status.share.root}`
-              : "No folder is shared yet."}
+            {items.length > 0
+              ? `Sharing ${items.length} item${items.length === 1 ? "" : "s"}.`
+              : "No folder or file is shared yet."}
           </p>
         </section>
 
@@ -1236,6 +1405,20 @@ function Icon({ name, big }: { name: string; big?: boolean }) {
           <path d="M12 16V4" />
           <path d="m7 9 5-5 5 5" />
           <path d="M4 17v3h16v-3" />
+        </svg>
+      );
+    case "download":
+      return (
+        <svg {...common}>
+          <path d="M12 4v10" />
+          <path d="m7 10 5 5 5-5" />
+          <path d="M4 18v2h16v-2" />
+        </svg>
+      );
+    case "x":
+      return (
+        <svg {...common}>
+          <path d="M6 6l12 12M18 6 6 18" />
         </svg>
       );
     case "trash":

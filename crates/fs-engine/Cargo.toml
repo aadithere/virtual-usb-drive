@@ -1,6 +1,6 @@
 [package]
 name = "fs-engine"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2021"
 description = "Virtual USB Drive filesystem engine (WinFsp user-mode filesystem)"
 # The `winfsp` crate is GPL-3.0, so this binary is GPL-3.0 as well.

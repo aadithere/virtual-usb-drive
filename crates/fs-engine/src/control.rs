@@ -202,6 +202,28 @@ fn handle(engine: &Arc<Engine>, token: &str, mut request: tiny_http::Request) ->
                 Err(err) => respond(request, 400, json!({ "error": format!("{err:#}") })),
             }
         }
+        (Method::Post, "/download") => {
+            let body = read_json(&mut request);
+            let path = body
+                .get("path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let dest = body
+                .get("dest")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if dest.trim().is_empty() {
+                return respond(request, 400, json!({ "error": "Choose where to save the file" }));
+            }
+            match engine.download_to(&path, std::path::Path::new(&dest)) {
+                Ok(bytes) => {
+                    respond(request, 200, json!({ "ok": true, "bytes": bytes, "dest": dest }))
+                }
+                Err(err) => respond(request, 500, json!({ "error": format!("{err:#}") })),
+            }
+        }
         (Method::Post, "/sync-now") => {
             engine.set_message("Sync requested".into());
             respond(request, 200, json!({ "ok": true }))
@@ -212,10 +234,16 @@ fn handle(engine: &Arc<Engine>, token: &str, mut request: tiny_http::Request) ->
             respond(request, 200, json!({ "ok": true }))
         }
         (Method::Post, "/open-share") => {
-            let dir = engine.cfg.read().share_root.clone();
-            if dir.trim().is_empty() {
+            let roots = engine.cfg.read().share_roots();
+            let Some(first) = roots.first() else {
                 return respond(request, 400, json!({ "error": "No shared folder is set" }));
-            }
+            };
+            let path = std::path::Path::new(first);
+            let dir = if path.is_dir() {
+                path.to_path_buf()
+            } else {
+                path.parent().map(|p| p.to_path_buf()).unwrap_or_default()
+            };
             let _ = std::process::Command::new("explorer").arg(dir).spawn();
             respond(request, 200, json!({ "ok": true }))
         }

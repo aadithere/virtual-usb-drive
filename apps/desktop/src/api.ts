@@ -5,6 +5,10 @@ export type ShareStatus = {
   port: number;
   root: string;
   folder: string;
+  /** Names of the folders and files this PC shares. */
+  items: string[];
+  /** Full paths of the shared items. */
+  paths: string[];
   url: string;
   code: string;
 };
@@ -53,6 +57,8 @@ export type Config = {
   role: string;
   provider: string;
   share_root: string;
+  /** Folders and files that this PC shares. Each one shows at the top of the drive. */
+  share_paths: string[];
   share_port: number;
   pairing_code: string;
   host_url: string;
@@ -118,6 +124,8 @@ export const api = {
   stopShare: () => call<{ ok: boolean }>("POST", "/share", { action: "stop" }),
   syncNow: () => call<{ ok: boolean }>("POST", "/sync-now"),
   openShare: () => call<{ ok: boolean }>("POST", "/open-share"),
+  download: (path: string, dest: string) =>
+    call<{ ok: boolean; bytes: number; dest: string }>("POST", "/download", { path, dest }),
   openCache: () => call<{ ok: boolean }>("POST", "/open-cache"),
 };
 

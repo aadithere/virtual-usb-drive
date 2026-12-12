@@ -10,8 +10,8 @@ does:
 
 | Role | What it does |
 | --- | --- |
-| **Storage PC** | Shares one folder over the local network. Keep the PC on. |
-| **Pen drive PC** | Connects to that share and mounts it as a drive letter. |
+| **Storage PC** | Chooses the folders and files to share. Keep the PC on. |
+| **Pen drive PC** | Connects, shows the files, and mounts the share as a drive letter. |
 
 There is no central server and no database service. The storage PC serves files
 directly from its own disk.
@@ -32,8 +32,9 @@ directly from its own disk.
   fs-engine on the storage PC  ->  shared folder on disk
 ```
 
-* The storage PC runs a small HTTP server over the chosen folder.
-  It keeps no index and no copy of the files.
+* The storage PC runs a small HTTP server over the folders and files that you
+  chose. Each chosen item appears at the top of the drive, and nothing else on
+  that PC is visible. It keeps no index and no copy of the files.
 * The pen drive PC keeps a local index (SQLite) and a cache folder. Opening a
   file downloads it once; later opens read the cache.
 * Writes go to a local temp file first, then upload. Background sync retries
@@ -61,17 +62,23 @@ services and does not use their APIs.
 
 1. Install the app and open it.
 2. Choose **This PC holds the files**.
-3. Pick the folder to share (or a cloud sync folder) and press **Start sharing**.
+3. Add one or more folders, and single files if you want, with **Add folders**
+   and **Add files** (or a cloud sync folder). Press **Start sharing**.
 4. Open the **Storage PC** tab. Note the **address** (for example
-   `192.168.1.20:4747`) and the **pairing code**.
+   `192.168.1.20:4747`) and the **pairing code**. You can add or remove shared
+   items at any time. Press **Save and restart share** after a change.
 
 ### 2. Pen drive PC
 
 1. Install the app and open it. Install WinFsp if the app says it is missing.
 2. Choose **This PC needs the drive**.
 3. Enter the address and the pairing code, then press **Connect**.
-4. On **Drive**, pick a free letter and press **Mount drive**.
-5. The drive appears in Explorer. Files open like on a USB stick.
+4. On **Drive**, look through the files. The download button on a file saves a
+   copy to this PC, with or without a mounted drive.
+5. Pick a free letter and press **Mount drive**. Only this PC decides whether to
+   mount and which letter to use.
+6. The drive appears in Explorer. Files open like on a USB stick, and they stay
+   in sync with the storage PC.
 
 Eject the drive before you close the app. Use **Eject** on the Drive tab.
 

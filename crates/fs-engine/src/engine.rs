@@ -75,7 +75,7 @@ impl Engine {
             active_uploads: AtomicU64::new(0),
             active_downloads: AtomicU64::new(0),
         });
-        if engine.cfg.read().is_host() && !engine.cfg.read().share_root.trim().is_empty() {
+        if engine.cfg.read().is_host() && engine.cfg.read().has_share() {
             if let Err(err) = engine.start_share() {
                 engine.set_error(format!("Share did not start: {err:#}"));
             }
@@ -126,7 +126,7 @@ impl Engine {
         if self.share_running() {
             return Ok(self.share_url());
         }
-        let (root, port, code) = {
+        let (roots, port, code) = {
             let mut cfg = self.cfg.write();
             if !cfg.is_host() {
                 bail!("This PC is set up as a client, not a storage PC");
@@ -134,17 +134,18 @@ impl Engine {
             cfg.ensure_pairing_code();
             let code = cfg.share_code();
             let _ = cfg.save(&self.cfg_path);
-            (cfg.share_root.clone(), cfg.share_port, code)
+            (cfg.share_roots(), cfg.share_port, code)
         };
-        if root.trim().is_empty() {
-            bail!("Choose a folder to share first");
+        if roots.is_empty() {
+            bail!("Choose at least one folder or file to share first");
         }
-        let handle = share::start(&root, port, &code, ENGINE_VERSION)?;
+        let handle = share::start(&roots, port, &code, ENGINE_VERSION)?;
         let url = self.share_url();
-        tracing::info!(%url, root = %handle.root, "share server started");
+        tracing::info!(%url, items = ?handle.roots, "share server started");
+        let names = handle.roots.join(", ");
         *self.share.lock() = Some(handle);
         self.rebuild_backends()?;
-        self.set_message(format!("Sharing {root}"));
+        self.set_message(format!("Sharing {names}"));
         Ok(url)
     }
 
@@ -455,30 +456,37 @@ impl Engine {
         let host_info = self.host_info.lock().clone();
         let total = cfg.volume_size_bytes;
         let share = self.share.lock();
-        let share_json = match share.as_ref() {
-            Some(handle) => serde_json::json!({
-                "running": true,
-                "port": handle.port,
-                "root": handle.root,
-                "folder": Path::new(&handle.root)
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_default(),
-                "url": self.share_url(),
-                "code": cfg.share_code(),
-            }),
-            None => serde_json::json!({
-                "running": false,
-                "port": cfg.share_port,
-                "root": cfg.share_root,
-                "folder": Path::new(&cfg.share_root)
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_default(),
-                "url": self.share_url(),
-                "code": cfg.share_code(),
-            }),
+        let config_roots = cfg.share_roots();
+        let (running, port, paths, names) = match share.as_ref() {
+            Some(handle) => (
+                true,
+                handle.port,
+                handle.paths.clone(),
+                handle.roots.clone(),
+            ),
+            None => (
+                false,
+                cfg.share_port,
+                config_roots.clone(),
+                config_roots
+                    .iter()
+                    .map(|p| Path::new(p)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| p.clone()))
+                    .collect(),
+            ),
         };
+        let share_json = serde_json::json!({
+            "running": running,
+            "port": port,
+            "root": names.first().cloned().unwrap_or_default(),
+            "folder": names.join(", "),
+            "items": names,
+            "paths": paths,
+            "url": self.share_url(),
+            "code": cfg.share_code(),
+        });
         serde_json::json!({
             "engine": "running",
             "version": ENGINE_VERSION,
@@ -516,6 +524,33 @@ impl Engine {
             "message": status.message,
             "uptime_ms": now_unix_ms() - self.started_at_ms,
         })
+    }
+
+    /// Copy one file of the drive to a folder on this PC. Works without a
+    /// mounted drive, so the pen drive PC can save single files.
+    pub fn download_to(&self, path: &str, dest: &Path) -> Result<u64> {
+        let node = self
+            .store
+            .resolve(path)?
+            .with_context(|| format!("{path} is not in the drive"))?;
+        if node.is_dir {
+            bail!("choose a file, not a folder");
+        }
+        if dest.as_os_str().is_empty() {
+            bail!("choose where to save the file");
+        }
+        let source = self.ensure_local(&node)?;
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent).ok();
+        }
+        let temp = PathBuf::from(format!("{}.vusd-part", dest.display()));
+        std::fs::copy(&source, &temp)
+            .with_context(|| format!("cannot write {}", dest.display()))?;
+        std::fs::rename(&temp, dest)
+            .with_context(|| format!("cannot save {}", dest.display()))?;
+        let bytes = std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
+        self.set_message(format!("Saved {} to {}", node.name, dest.display()));
+        Ok(bytes)
     }
 
     pub fn browse(&self, path: &str) -> Result<Vec<serde_json::Value>> {

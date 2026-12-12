@@ -16,8 +16,12 @@ pub struct Config {
     /// Where the shared folder lives: "folder", "onedrive", "googledrive",
     /// "dropbox" or "custom". Only used by the host role.
     pub provider: String,
-    /// Host role: the folder on this PC that is shared.
+    /// Host role: the folder on this PC that is shared. Kept for older
+    /// config files; `share_paths` (folders and files) is the real list.
     pub share_root: String,
+    /// Host role: the folders and files that this PC shares. Each one appears
+    /// as an item at the top of the drive.
+    pub share_paths: Vec<String>,
     /// Host role: TCP port for the LAN share.
     pub share_port: u16,
     /// Host role: code that a client must send. Empty = generate at startup.
@@ -54,6 +58,7 @@ impl Default for Config {
             role: "client".into(),
             provider: "folder".into(),
             share_root: String::new(),
+            share_paths: Vec::new(),
             share_port: 4747,
             pairing_code: String::new(),
             host_url: String::new(),
@@ -163,6 +168,28 @@ impl Config {
         }
     }
 
+    /// The folders and files that this PC shares. Falls back to the old
+    /// single `share_root` value.
+    pub fn share_roots(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .share_paths
+            .iter()
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect();
+        if out.is_empty() {
+            let root = self.share_root.trim();
+            if !root.is_empty() {
+                out.push(root.to_string());
+            }
+        }
+        out
+    }
+
+    pub fn has_share(&self) -> bool {
+        !self.share_roots().is_empty()
+    }
+
     pub fn provider_label(&self) -> &'static str {
         match self.provider.as_str() {
             "onedrive" => "OneDrive",
@@ -177,8 +204,8 @@ impl Config {
         if !self.is_host() && !self.role.eq_ignore_ascii_case("client") {
             anyhow::bail!("Role must be host or client");
         }
-        if self.is_host() && self.share_root.trim().is_empty() {
-            anyhow::bail!("Choose a folder to share");
+        if self.is_host() && !self.has_share() {
+            anyhow::bail!("Choose at least one folder or file to share");
         }
         if self.share_port == 0 {
             anyhow::bail!("The share port must be between 1 and 65535");

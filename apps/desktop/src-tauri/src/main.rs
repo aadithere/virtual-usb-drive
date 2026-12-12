@@ -129,7 +129,7 @@ fn engine_request(
     let runtime = ensure_engine(&state)?;
     let url = format!("http://127.0.0.1:{}{}", runtime.port, path);
     let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(180))
+        .timeout(Duration::from_secs(1800))
         .build()
         .map_err(|err| err.to_string())?;
     let mut request = if method.eq_ignore_ascii_case("POST") {

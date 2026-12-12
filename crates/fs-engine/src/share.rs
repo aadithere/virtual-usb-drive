@@ -1,13 +1,16 @@
-//! LAN share server. Exposes one folder over HTTP so a remote PC can mount it.
+//! LAN share server. Exposes the folders and files that the storage PC chose.
 //!
-//! All paths in the protocol are relative to the shared folder, with `/` as
-//! the separator. The server never follows a path outside the shared folder.
+//! Protocol paths use `/` as the separator. The first segment is the display
+//! name of one shared folder or file; an empty path is the volume root. Each
+//! shared item appears at the top of the drive, so the other PC sees exactly
+//! what the storage PC picked. The server never follows a path outside a
+//! shared item.
 
 use anyhow::{bail, Context, Result};
 use serde_json::json;
 use std::fs;
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -16,24 +19,31 @@ use tiny_http::{Header, Method, Response, Server};
 
 pub const PRODUCT: &str = "VirtualUSBDrive";
 
+/// One item that the storage PC shares: a folder or a single file.
+#[derive(Debug, Clone)]
+pub struct ShareRoot {
+    /// Name shown as the top-level item on the other PC.
+    pub name: String,
+    pub path: PathBuf,
+    pub is_dir: bool,
+}
+
 pub struct ShareHandle {
     pub shutdown: Arc<AtomicBool>,
     pub port: u16,
-    pub root: String,
+    /// Display names of the shared items.
+    pub roots: Vec<String>,
+    /// Full paths on this PC.
+    pub paths: Vec<String>,
     pub thread: Option<thread::JoinHandle<()>>,
 }
 
 /// Start the share server on all interfaces. Returns once the port is bound.
-pub fn start(root: &str, port: u16, code: &str, version: &str) -> Result<ShareHandle> {
-    let root_path = PathBuf::from(root.trim());
-    if root_path.as_os_str().is_empty() {
-        bail!("Choose a folder to share");
+pub fn start(roots: &[String], port: u16, code: &str, version: &str) -> Result<ShareHandle> {
+    let roots = build_roots(roots)?;
+    if roots.is_empty() {
+        bail!("Choose at least one folder or file to share");
     }
-    fs::create_dir_all(&root_path)
-        .with_context(|| format!("cannot create {}", root_path.display()))?;
-    let root_path = root_path
-        .canonicalize()
-        .with_context(|| format!("cannot open {}", root_path.display()))?;
 
     let server = Server::http(("0.0.0.0", port))
         .map_err(|err| anyhow::anyhow!("cannot open port {port}: {err}"))?;
@@ -47,14 +57,19 @@ pub fn start(root: &str, port: u16, code: &str, version: &str) -> Result<ShareHa
     let shutdown_thread = shutdown.clone();
     let code = code.trim().to_uppercase();
     let version = version.to_string();
-    let root_for_thread = root_path.clone();
+    let names: Vec<String> = roots.iter().map(|r| r.name.clone()).collect();
+    let paths: Vec<String> = roots
+        .iter()
+        .map(|r| r.path.to_string_lossy().to_string())
+        .collect();
+    let roots_for_thread = roots.clone();
     let thread = thread::Builder::new()
         .name("share-server".into())
         .spawn(move || {
             while !shutdown_thread.load(Ordering::SeqCst) {
                 match server.recv_timeout(Duration::from_millis(400)) {
                     Ok(Some(request)) => {
-                        let _ = handle(&root_for_thread, &code, &version, request);
+                        let _ = handle(&roots_for_thread, &code, &version, request);
                     }
                     Ok(None) => {}
                     Err(err) => {
@@ -69,12 +84,68 @@ pub fn start(root: &str, port: u16, code: &str, version: &str) -> Result<ShareHa
     Ok(ShareHandle {
         shutdown,
         port: bound,
-        root: root_path.to_string_lossy().to_string(),
+        roots: names,
+        paths,
         thread: Some(thread),
     })
 }
 
-fn handle(root: &Path, code: &str, version: &str, mut request: tiny_http::Request) -> Result<()> {
+/// Check the chosen paths and give each one a unique display name.
+fn build_roots(chosen: &[String]) -> Result<Vec<ShareRoot>> {
+    let mut roots: Vec<ShareRoot> = Vec::new();
+    for raw in chosen {
+        let text = raw.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let path = PathBuf::from(text);
+        let Ok(meta) = fs::metadata(&path) else {
+            tracing::warn!(path = %path.display(), "shared item is missing; skipping it");
+            continue;
+        };
+        let is_dir = meta.is_dir();
+        let path = path
+            .canonicalize()
+            .with_context(|| format!("cannot open {}", path.display()))?;
+        let base = display_name(&path);
+        let name = unique_name(&roots, &base);
+        tracing::info!(name = %name, path = %path.display(), "sharing item");
+        roots.push(ShareRoot { name, path, is_dir });
+    }
+    Ok(roots)
+}
+
+fn display_name(path: &Path) -> String {
+    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+        if !name.trim().is_empty() {
+            return name.trim().to_string();
+        }
+    }
+    // A drive root such as `C:\`.
+    let text = path.to_string_lossy().to_string();
+    let cleaned = text.trim_end_matches(['\\', '/']).to_string();
+    if cleaned.is_empty() {
+        "Shared".to_string()
+    } else {
+        format!("Drive {}", cleaned.replace(':', ""))
+    }
+}
+
+fn unique_name(roots: &[ShareRoot], base: &str) -> String {
+    let taken = |name: &str| roots.iter().any(|r| r.name.eq_ignore_ascii_case(name));
+    if !taken(base) {
+        return base.to_string();
+    }
+    for round in 2..1000 {
+        let candidate = format!("{base} ({round})");
+        if !taken(&candidate) {
+            return candidate;
+        }
+    }
+    base.to_string()
+}
+
+fn handle(roots: &[ShareRoot], code: &str, version: &str, mut request: tiny_http::Request) -> Result<()> {
     let url = request.url().to_string();
     let path = url.split('?').next().unwrap_or("").to_string();
     let query = url
@@ -101,24 +172,35 @@ fn handle(root: &Path, code: &str, version: &str, mut request: tiny_http::Reques
 
     match (method, path.as_str()) {
         (Method::Get, "/v1/info") => {
-            let (files, bytes) = folder_stats(root).unwrap_or((0, 0));
+            let (files, bytes) = folder_stats(roots);
             respond_json(
                 request,
                 200,
                 json!({
                     "product": PRODUCT,
                     "version": version,
-                    "name": folder_name(root),
-                    "root": root.to_string_lossy(),
+                    "name": share_name(roots),
+                    "root": roots
+                        .iter()
+                        .map(|r| r.path.to_string_lossy().to_string())
+                        .collect::<Vec<_>>()
+                        .join("; "),
                     "files": files,
                     "bytes": bytes,
+                    "roots": roots.iter().map(|r| json!({
+                        "name": r.name,
+                        "is_dir": r.is_dir,
+                    })).collect::<Vec<_>>(),
                 }),
             )
         }
         (Method::Get, "/v1/list") => {
             let rel = query_param(&query, "path").unwrap_or_default();
-            match resolve_rel(root, &rel) {
-                Ok(dir) if dir.is_dir() => match list_dir(root, &dir) {
+            if rel.trim().trim_matches('/').is_empty() {
+                return respond_json(request, 200, json!({ "entries": root_entries(roots) }));
+            }
+            match resolve_rel(roots, &rel) {
+                Ok(dir) if dir.is_dir() => match list_dir(roots, &dir) {
                     Ok(entries) => respond_json(request, 200, json!({ "entries": entries })),
                     Err(err) => respond_json(request, 500, json!({ "error": format!("{err:#}") })),
                 },
@@ -128,8 +210,15 @@ fn handle(root: &Path, code: &str, version: &str, mut request: tiny_http::Reques
         }
         (Method::Get, "/v1/stat") => {
             let rel = query_param(&query, "path").unwrap_or_default();
-            match resolve_rel(root, &rel) {
-                Ok(p) => match entry_for(root, &p) {
+            if rel.trim().trim_matches('/').is_empty() {
+                return respond_json(
+                    request,
+                    200,
+                    json!({ "rel": "", "name": share_name(roots), "is_dir": true, "size": 0, "modified_ms": 0 }),
+                );
+            }
+            match resolve_rel(roots, &rel) {
+                Ok(p) => match entry_for(roots, &p) {
                     Some(entry) => respond_json(request, 200, entry),
                     None => respond_json(request, 404, json!({ "error": "not found" })),
                 },
@@ -138,7 +227,7 @@ fn handle(root: &Path, code: &str, version: &str, mut request: tiny_http::Reques
         }
         (Method::Get, "/v1/read") => {
             let rel = query_param(&query, "path").unwrap_or_default();
-            let target = match resolve_rel(root, &rel) {
+            let target = match resolve_rel(roots, &rel) {
                 Ok(p) => p,
                 Err(err) => {
                     return respond_json(request, 400, json!({ "error": format!("{err:#}") }))
@@ -161,7 +250,7 @@ fn handle(root: &Path, code: &str, version: &str, mut request: tiny_http::Reques
             let mtime = query_param(&query, "mtime")
                 .and_then(|v| v.parse::<i64>().ok())
                 .unwrap_or(0);
-            let target = match resolve_rel(root, &rel) {
+            let target = match resolve_rel(roots, &rel) {
                 Ok(p) => p,
                 Err(err) => {
                     return respond_json(request, 400, json!({ "error": format!("{err:#}") }))
@@ -170,7 +259,7 @@ fn handle(root: &Path, code: &str, version: &str, mut request: tiny_http::Reques
             if target.is_dir() {
                 return respond_json(request, 400, json!({ "error": "path is a folder" }));
             }
-            let result = write_body(&mut request, root, &target, mtime);
+            let result = write_body(&mut request, roots, &target, mtime);
             match result {
                 Ok(entry) => respond_json(request, 200, entry),
                 Err(err) => respond_json(request, 500, json!({ "error": format!("{err:#}") })),
@@ -178,7 +267,7 @@ fn handle(root: &Path, code: &str, version: &str, mut request: tiny_http::Reques
         }
         (Method::Post, "/v1/mkdir") => {
             let rel = query_param(&query, "path").unwrap_or_default();
-            match resolve_rel(root, &rel).and_then(|p| {
+            match resolve_rel(roots, &rel).and_then(|p| {
                 fs::create_dir_all(&p).with_context(|| format!("cannot create {}", p.display()))
             }) {
                 Ok(()) => respond_json(request, 200, json!({ "ok": true })),
@@ -188,8 +277,8 @@ fn handle(root: &Path, code: &str, version: &str, mut request: tiny_http::Reques
         (Method::Post, "/v1/move") => {
             let from = query_param(&query, "from").unwrap_or_default();
             let to = query_param(&query, "to").unwrap_or_default();
-            let result = resolve_rel(root, &from).and_then(|src| {
-                let dest = resolve_rel(root, &to)?;
+            let result = resolve_rel(roots, &from).and_then(|src| {
+                let dest = resolve_rel(roots, &to)?;
                 if let Some(parent) = dest.parent() {
                     fs::create_dir_all(parent).ok();
                 }
@@ -206,10 +295,18 @@ fn handle(root: &Path, code: &str, version: &str, mut request: tiny_http::Reques
         }
         (Method::Post, "/v1/delete") => {
             let rel = query_param(&query, "path").unwrap_or_default();
-            if rel.trim().trim_matches('/').is_empty() {
+            let cleaned = rel.trim().trim_matches('/');
+            if cleaned.is_empty() {
                 return respond_json(request, 400, json!({ "error": "cannot delete the share root" }));
             }
-            match resolve_rel(root, &rel) {
+            if !cleaned.contains('/') {
+                return respond_json(
+                    request,
+                    400,
+                    json!({ "error": "a shared folder or file can only be removed on the storage PC" }),
+                );
+            }
+            match resolve_rel(roots, &rel) {
                 Ok(target) => match remove_path(&target) {
                     Ok(()) => respond_json(request, 200, json!({ "ok": true })),
                     Err(err) => {
@@ -235,7 +332,7 @@ fn remove_path(target: &Path) -> Result<()> {
 
 fn write_body(
     request: &mut tiny_http::Request,
-    root: &Path,
+    roots: &[ShareRoot],
     target: &Path,
     mtime: i64,
 ) -> Result<serde_json::Value> {
@@ -279,10 +376,10 @@ fn write_body(
             let _ = file.set_times(times);
         }
     }
-    Ok(entry_for(root, target).unwrap_or_else(|| json!({})))
+    Ok(entry_for(roots, target).unwrap_or_else(|| json!({})))
 }
 
-fn list_dir(root: &Path, dir: &Path) -> Result<Vec<serde_json::Value>> {
+fn list_dir(roots: &[ShareRoot], dir: &Path) -> Result<Vec<serde_json::Value>> {
     let mut entries = Vec::new();
     for item in fs::read_dir(dir)? {
         let Ok(item) = item else { continue };
@@ -290,7 +387,7 @@ fn list_dir(root: &Path, dir: &Path) -> Result<Vec<serde_json::Value>> {
         if name.starts_with(".vusd-tmp-") {
             continue;
         }
-        if let Some(entry) = entry_for(root, &item.path()) {
+        if let Some(entry) = entry_for(roots, &item.path()) {
             entries.push(entry);
         }
     }
@@ -308,21 +405,60 @@ fn list_dir(root: &Path, dir: &Path) -> Result<Vec<serde_json::Value>> {
     Ok(entries)
 }
 
-fn entry_for(root: &Path, path: &Path) -> Option<serde_json::Value> {
+/// One entry for each shared item, so the volume root shows what the storage
+/// PC chose.
+fn root_entries(roots: &[ShareRoot]) -> Vec<serde_json::Value> {
+    let mut entries = Vec::new();
+    for root in roots {
+        let Ok(meta) = fs::metadata(&root.path) else {
+            continue;
+        };
+        entries.push(json!({
+            "rel": root.name,
+            "name": root.name,
+            "is_dir": meta.is_dir(),
+            "size": if meta.is_dir() { 0 } else { meta.len() },
+            "modified_ms": modified_ms(&meta),
+        }));
+    }
+    entries
+}
+
+fn entry_for(roots: &[ShareRoot], path: &Path) -> Option<serde_json::Value> {
     let meta = fs::metadata(path).ok()?;
-    let rel = relative(root, path);
+    let root = root_of(roots, path)?;
+    let rel = join_rel(&root.name, &relative(&root.path, path));
     Some(json!({
         "rel": rel,
         "name": path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
         "is_dir": meta.is_dir(),
         "size": if meta.is_dir() { 0 } else { meta.len() },
-        "modified_ms": meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0),
+        "modified_ms": modified_ms(&meta),
     }))
+}
+
+fn modified_ms(meta: &fs::Metadata) -> i64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn join_rel(name: &str, rel: &str) -> String {
+    if rel.is_empty() {
+        name.to_string()
+    } else {
+        format!("{name}/{rel}")
+    }
+}
+
+/// The shared item that holds `path`.
+fn root_of<'a>(roots: &'a [ShareRoot], path: &Path) -> Option<&'a ShareRoot> {
+    roots
+        .iter()
+        .filter(|r| path.starts_with(&r.path))
+        .max_by_key(|r| r.path.components().count())
 }
 
 fn relative(root: &Path, path: &Path) -> String {
@@ -336,47 +472,78 @@ fn relative(root: &Path, path: &Path) -> String {
     }
 }
 
-/// Turn a relative path from the protocol into a path under `root`.
-fn resolve_rel(root: &Path, rel: &str) -> Result<PathBuf> {
+/// Turn a protocol path (first segment = shared item name) into a real path.
+fn resolve_rel(roots: &[ShareRoot], rel: &str) -> Result<PathBuf> {
     let rel = rel.trim().trim_matches('/');
-    let mut path = root.to_path_buf();
-    if !rel.is_empty() {
-        for segment in rel.split('/') {
-            if segment.is_empty() || segment == "." || segment == ".." {
-                bail!("unsafe path");
-            }
-            if segment.contains('\\') || segment.contains(':') {
-                bail!("unsafe path");
-            }
-            path.push(segment);
-        }
+    if rel.is_empty() {
+        bail!("no shared item chosen");
+    }
+    let mut parts = rel.split('/');
+    let first = parts.next().unwrap_or("");
+    check_segment(first)?;
+    let root = roots
+        .iter()
+        .find(|r| r.name.eq_ignore_ascii_case(first))
+        .with_context(|| format!("{first} is not shared by the storage PC"))?;
+    let mut path = root.path.clone();
+    for segment in parts {
+        check_segment(segment)?;
+        path.push(segment);
     }
     Ok(path)
 }
 
-fn folder_name(root: &Path) -> String {
-    root.file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| root.to_string_lossy().to_string())
+fn check_segment(segment: &str) -> Result<()> {
+    if segment.is_empty() || segment == "." || segment == ".." {
+        bail!("unsafe path");
+    }
+    if segment.contains('\\') || segment.contains(':') {
+        bail!("unsafe path");
+    }
+    if Path::new(segment)
+        .components()
+        .any(|c| !matches!(c, Component::Normal(_)))
+    {
+        bail!("unsafe path");
+    }
+    Ok(())
 }
 
-fn folder_stats(root: &Path) -> Result<(u64, u64)> {
+fn share_name(roots: &[ShareRoot]) -> String {
+    match roots {
+        [] => "Shared folder".to_string(),
+        [one] => one.name.clone(),
+        many => format!("{} shared items", many.len()),
+    }
+}
+
+fn folder_stats(roots: &[ShareRoot]) -> (u64, u64) {
     let mut files = 0;
     let mut bytes = 0u64;
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(reader) = fs::read_dir(&dir) else { continue };
-        for item in reader.flatten() {
-            let Ok(meta) = item.metadata() else { continue };
-            if meta.is_dir() {
-                stack.push(item.path());
-            } else {
-                files += 1;
-                bytes += meta.len();
+    for root in roots {
+        let Ok(meta) = fs::metadata(&root.path) else {
+            continue;
+        };
+        if !meta.is_dir() {
+            files += 1;
+            bytes += meta.len();
+            continue;
+        }
+        let mut stack = vec![root.path.clone()];
+        while let Some(dir) = stack.pop() {
+            let Ok(reader) = fs::read_dir(&dir) else { continue };
+            for item in reader.flatten() {
+                let Ok(meta) = item.metadata() else { continue };
+                if meta.is_dir() {
+                    stack.push(item.path());
+                } else {
+                    files += 1;
+                    bytes += meta.len();
+                }
             }
         }
     }
-    Ok((files, bytes))
+    (files, bytes)
 }
 
 fn respond_json(request: tiny_http::Request, status: u16, body: serde_json::Value) -> Result<()> {
@@ -432,13 +599,42 @@ fn percent_decode(value: &str) -> String {
 mod tests {
     use super::*;
 
+    fn roots() -> Vec<ShareRoot> {
+        vec![
+            ShareRoot {
+                name: "Docs".into(),
+                path: PathBuf::from("C:\\share"),
+                is_dir: true,
+            },
+            ShareRoot {
+                name: "report.pdf".into(),
+                path: PathBuf::from("C:\\files\\report.pdf"),
+                is_dir: false,
+            },
+        ]
+    }
+
     #[test]
     fn rejects_unsafe_relative_paths() {
-        let root = Path::new("C:\\share");
-        assert!(resolve_rel(root, "docs/a.txt").is_ok());
-        assert!(resolve_rel(root, "docs/../../escape").is_err());
-        assert!(resolve_rel(root, "..").is_err());
-        assert!(resolve_rel(root, "C:/Windows").is_err());
+        let roots = roots();
+        assert!(resolve_rel(&roots, "Docs/a.txt").is_ok());
+        assert!(resolve_rel(&roots, "Docs/../../escape").is_err());
+        assert!(resolve_rel(&roots, "..").is_err());
+        assert!(resolve_rel(&roots, "C:/Windows").is_err());
+        assert!(resolve_rel(&roots, "Unknown/a.txt").is_err());
+    }
+
+    #[test]
+    fn first_segment_picks_the_shared_item() {
+        let roots = roots();
+        assert_eq!(
+            resolve_rel(&roots, "docs/nested/a.txt").unwrap(),
+            PathBuf::from("C:\\share\\nested\\a.txt")
+        );
+        assert_eq!(
+            resolve_rel(&roots, "report.pdf").unwrap(),
+            PathBuf::from("C:\\files\\report.pdf")
+        );
     }
 
     #[test]
@@ -446,6 +642,19 @@ mod tests {
         let root = Path::new("C:\\share");
         let p = root.join("docs").join("a.txt");
         assert_eq!(relative(root, &p), "docs/a.txt");
+        assert_eq!(join_rel("Docs", "docs/a.txt"), "Docs/docs/a.txt");
+        assert_eq!(join_rel("Docs", ""), "Docs");
+    }
+
+    #[test]
+    fn duplicate_names_are_made_unique() {
+        let existing = vec![ShareRoot {
+            name: "Docs".into(),
+            path: PathBuf::from("C:\\a\\Docs"),
+            is_dir: true,
+        }];
+        assert_eq!(unique_name(&existing, "Docs"), "Docs (2)");
+        assert_eq!(unique_name(&existing, "Photos"), "Photos");
     }
 
     #[test]
